@@ -1,4 +1,4 @@
-name: CI
+name: ci
 
 on:
   push:
@@ -9,17 +9,22 @@ permissions:
   contents: read
 
 jobs:
-  smoke:
+  test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.14"
-          cache: pip
-      - name: Install
-        run: python -m pip install -e .
-      - name: Compile
-        run: python -m py_compile wrapper.py eval.py
-      - name: CLI smoke
-        run: python eval.py --help
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run ruff format --check
+      - run: uv run ruff check
+      - run: uv run pytest
+      - name: Results match the README
+        if: matrix.python == '3.13' && hashFiles('results/answers.jsonl') != ''
+        run: uv run expel report --readme README.md && git diff --exit-code
