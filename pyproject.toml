@@ -1,10 +1,31 @@
 [project]
 name = "expel-hallucinations"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "A cited / inference / abstain output contract for Claude, measured on SimpleQA Verified."
 readme = "README.md"
-requires-python = ">=3.14"
-dependencies = ["anthropic>=0.100.0", "matplotlib>=3.10.9"]
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["anthropic>=2.21"]
 
-[tool.setuptools]
-py-modules = ["main", "wrapper", "eval"]
+[project.scripts]
+expel = "expel.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=9.2", "ruff>=0.17"]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "expel"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:anyio"
