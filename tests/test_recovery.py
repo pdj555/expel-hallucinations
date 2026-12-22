@@ -214,3 +214,32 @@ def test_grader_refusal_keeps_cost_and_drops_partial_text(tmp_path, fake):
     assert row.calls[-1]["stop"] == "refusal" and row.grade == "ERROR"
     assert row.usd == pytest.approx(0.036)
     assert "refused prefix" not in path.read_text()
+
+
+@pytest.mark.parametrize("damage", ["truncate", "edit", "seal", "metadata"])
+def test_damage_during_answer_stops_before_grading(tmp_path, fake, damage):
+    path = tmp_path / "answers.jsonl"
+
+    def respond(req):
+        if len(client.calls) == 1:
+            if damage == "truncate":
+                path.write_bytes(b"")
+            elif damage == "edit":
+                before = path.read_bytes()
+                after = before.replace(b'"id": 1', b'"id": 2')
+                assert before != after and len(before) == len(after)
+                path.write_bytes(after)
+            elif damage == "seal":
+                (tmp_path / "ledger.sha256").unlink()
+            else:
+                (tmp_path / "meta.json").unlink()
+            return message("Paris")
+        return message('{"grade":"CORRECT"}', model=req["model"])
+
+    client = fake(respond)
+    with pytest.raises(bench.CheckpointError):
+        asyncio.run(bench.Runner(client, path).run(QS[:1], ["plain"]))
+    assert len(client.calls) == 1
+    with pytest.raises(ValueError):
+        asyncio.run(bench.Runner(client, path).run(QS[:1], ["plain"]))
+    assert len(client.calls) == 1

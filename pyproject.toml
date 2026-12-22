@@ -1,9 +1,10 @@
 [project]
 name = "expel-hallucinations"
 version = "0.2.0"
-description = "A cited / inference / abstain output contract for Claude, measured on SimpleQA Verified."
+description = "A Claude output contract and an evaluation runner for SimpleQA Verified."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["anthropic>=2.21"]
 

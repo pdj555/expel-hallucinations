@@ -446,17 +446,29 @@ class Runner:
         self._sem = asyncio.Semaphore(concurrency)
         self._funds = asyncio.Condition()
 
+    def _checkpoint_state(self) -> tuple[tuple[int, ...], ...]:
+        # Catch changes between writes without rehashing the entire growing
+        # ledger each time. The directory lock still requires cooperating writers.
+        paths = self.out, self.out.with_name("ledger.sha256"), self.out.with_name("meta.json")
+        return tuple(
+            (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            for s in (path.stat() for path in paths)
+        )
+
     def _save(self, rec: Record) -> None:
         # Never dispatch until both the line and its digest are durable. A crash
         # between writes leaves a mismatch, which must be inspected before resume.
         try:
+            if self._checkpoint_state() != self._checkpoint:
+                raise ValueError("checkpoint changed during run")
             line = (json.dumps(asdict(rec), allow_nan=False) + "\n").encode()
-            with self.out.open("ab") as f:
+            with os.fdopen(os.open(self.out, os.O_WRONLY | os.O_APPEND), "ab") as f:
                 f.write(line)
                 f.flush()
                 os.fsync(f.fileno())
             self._digest.update(line)
             atomic_write(self.out.with_name("ledger.sha256"), self._digest.hexdigest() + "\n")
+            self._checkpoint = self._checkpoint_state()
         except Exception as exc:
             self._blocked = True
             raise CheckpointError("checkpoint failed, inspect the ledger") from exc
@@ -591,6 +603,7 @@ class Runner:
         )
         meta = manifest(self.out, spec)
         records = {(r.id, r.arm): r for r in read_records(self.out, meta, digest=self._digest)}
+        self._checkpoint = self._checkpoint_state()
         self.spent = round(sum(r.usd for r in records.values()), 9)
         self.held = round(sum(r.held for r in records.values()), 9)
         if any(c.get("blocked") for r in records.values() for c in r.calls):
