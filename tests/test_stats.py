@@ -35,6 +35,8 @@ def test_paired_diff():
 
 
 def rec(i, arm, grade, conf=None, above=None, **kw):
+    if conf is not None:
+        kw.setdefault("spans", [{"kind": "inference", "text": "x", "confidence": conf}])
     return Record(i, arm, "x", grade, confidence=conf, grade_above=above, **kw)
 
 
@@ -71,3 +73,112 @@ def test_summarize():
 def test_summarize_needs_paired_records():
     with pytest.raises(ValueError):
         summarize([rec(1, "plain", "CORRECT")])
+
+
+def test_missing_threshold_does_not_turn_a_wrong_answer_into_a_decline():
+    records = [
+        rec(1, "plain", "INCORRECT"),
+        rec(1, "decline", "INCORRECT"),
+        rec(1, "contract", "INCORRECT", 0.9),
+    ]
+    with pytest.raises(ValueError, match="threshold"):
+        summarize(records)
+    with pytest.raises(ValueError):
+        rates(["ERROR"])
+    records += [
+        rec(2, "contract", "CORRECT", 0.7, "CORRECT"),
+        rec(2, "plain", "CORRECT"),
+        rec(2, "decline", "INCORRECT"),
+    ]
+    s = summarize(records, expected=3)
+    assert s["n"] == 1 and s["expected"] == 3
+    assert s["complete"] == {"plain": 2, "decline": 2, "contract": 1}
+    assert s["rows"]["contract_above"]["declined"] == 0
+    assert s["vs_decline"]["contract"]["wrong"] == (-1, -1, -1)
+    assert s["vs_plain"]["contract"]["wrong"] == (0, 0, 0)
+
+
+def test_pairs_align_by_id_and_multiclaim_answer_has_no_claim_label():
+    rows = [
+        rec(2, "plain", "INCORRECT"),
+        rec(1, "plain", "CORRECT"),
+        rec(1, "decline", "INCORRECT"),
+        rec(2, "decline", "CORRECT"),
+        rec(2, "contract", "CORRECT", 0.9, "CORRECT"),
+        rec(
+            1,
+            "contract",
+            "INCORRECT",
+            1.0,
+            "CORRECT",
+            spans=[{"kind": "inference"}, {"kind": "inference"}],
+        ),
+    ]
+    s = summarize(rows)
+    assert s["vs_decline"]["contract"]["wrong"] == (0, 0, 0)
+    assert s["vs_plain"]["contract"]["wrong"] == (0, -1, 1)
+    assert s["calibration"]["attempted"] == 2
+    assert s["calibration"]["n"] == 1
+    assert s["calibration"]["brier"] == pytest.approx(0.01)
+    with pytest.raises(ValueError, match="duplicate"):
+        summarize([*rows, rows[-1]])
+
+
+def test_equal_accuracy_can_hide_lost_correct_answers():
+    pairs = [
+        ("CORRECT", "CORRECT"),
+        ("CORRECT", "NOT_ATTEMPTED"),
+        ("INCORRECT", "CORRECT"),
+        ("INCORRECT", "NOT_ATTEMPTED"),
+    ]
+    records = []
+    for i, (before, after) in enumerate(pairs):
+        records.extend(
+            [
+                rec(i, "plain", before),
+                rec(i, "decline", before),
+                rec(i, "contract", after, above=after),
+            ]
+        )
+    s = summarize(reversed(records))
+    assert s["vs_decline"]["contract"]["correct"][0] == 0
+    assert s["permission_to_contract"]["CORRECT"]["CORRECT"] == 1
+    assert s["permission_to_contract"]["CORRECT"]["NOT_ATTEMPTED"] == 1
+    assert s["permission_to_contract"]["INCORRECT"]["CORRECT"] == 1
+    assert s["permission_to_contract"]["INCORRECT"]["NOT_ATTEMPTED"] == 1
+
+
+def test_paired_errors_and_sensitivity_use_question_ids():
+    # Synthetic cases. Only one of the four disagreements involves an output failure.
+    cases = [
+        (11, "INCORRECT", "CORRECT", None),
+        (17, "INCORRECT", "NOT_ATTEMPTED", None),
+        (21, "INCORRECT", "NOT_ATTEMPTED", None),
+        (23, "NOT_ATTEMPTED", "INCORRECT", "truncated"),
+        (32, "INCORRECT", "INCORRECT", None),
+        (33, "CORRECT", "CORRECT", None),
+    ]
+    rows = []
+    for qid, before, after, failure in cases:
+        rows.extend(
+            [
+                rec(qid, "plain", "CORRECT"),
+                rec(qid, "decline", before, error=failure),
+                rec(qid, "contract", after, above=after),
+            ]
+        )
+    s = summarize(reversed(rows))
+    assert s["paired_errors"] == {
+        "n": 6,
+        "permission_only": [11, 17, 21],
+        "contract_only": [23],
+        "both": 1,
+        "neither": 1,
+        "p_exact": 0.625,
+    }
+    assert s["without_failures"] == {
+        **s["paired_errors"],
+        "n": 5,
+        "contract_only": [],
+        "p_exact": 0.25,
+    }

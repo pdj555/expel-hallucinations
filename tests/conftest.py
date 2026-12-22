@@ -7,7 +7,7 @@ from anthropic.types import Message
 
 
 def message(
-    text: str, stop_reason: str = "end_turn", model: str = "claude-opus-5-5", tokens: int = 1000
+    text: str, stop_reason: str = "end_turn", model: str = "claude-opus-5-6", tokens: int = 1000
 ) -> Message:
     return Message.model_validate(
         {

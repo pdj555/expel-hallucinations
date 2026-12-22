@@ -4,11 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: First N questions; blank for all 1,000
-        required: false
+        description: First N questions (blank for all 1,000)
+        default: "6"
       max_usd:
-        description: Stop starting calls past this many dollars
-        default: "60"
+        description: Cumulative USD budget including reservations
+        default: "1"
+      publish:
+        description: Publish raw answers and grades on a public branch after success
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -33,15 +37,14 @@ jobs:
           MAX_USD: ${{ inputs.max_usd }}
         run: uv run expel run --max-usd "$MAX_USD" ${LIMIT:+--limit "$LIMIT"} --readme README.md
       - name: Summary
-        if: always()
         run: sed -n '/<!-- results -->/,/<!-- \/results -->/p' README.md >> "$GITHUB_STEP_SUMMARY"
       - name: Push results to run/${{ github.run_id }}
-        if: always() && hashFiles('results/answers.jsonl') != ''
+        if: success() && inputs.publish && hashFiles('results/summary.json') != ''
         env:
           TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f results README.md
+          git add -f results/{answers.jsonl,meta.json,ledger.sha256,summary.json} README.md
           git commit -qm "Results from run ${{ github.run_id }}"
           git push -q "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/run/${{ github.run_id }}"

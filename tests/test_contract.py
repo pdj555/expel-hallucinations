@@ -50,7 +50,7 @@ def test_every_object_is_closed_and_fully_required():
 
 def test_request_shape():
     req = request("Who wrote Dune?", [Source("s1", "Frank Herbert wrote Dune.")])
-    assert req["model"] == "claude-opus-5-5"
+    assert req["model"] == "claude-opus-5-6"
     assert req["output_config"]["effort"] == "medium"
     assert req["output_config"]["format"]["type"] == "json_schema"
     assert req["messages"] == [
@@ -128,3 +128,27 @@ def test_ask_sends_one_request(fake):
     reply, msg = asyncio.run(ask(client, "Who wrote Dune?", [Source("s1", "Herbert wrote Dune.")]))
     assert reply.claims == (Cited("Herbert", "s1", 0.9),)
     assert len(client.calls) == 1 and msg.stop_reason == "end_turn"
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        spans({"kind": "inference", "text": None, "confidence": 1}),
+        spans({"kind": "inference", "text": ["x"], "confidence": 1}),
+        spans({"kind": "inference", "text": "x", "confidence": 1, "source": "s1"}),
+        spans({"kind": "abstain"}),
+        spans({"kind": "abstain", "reason": " "}),
+        spans({"kind": "abstain", "reason": 0}),
+        spans({"kind": "abstain", "reason": "unsure", "text": "a hidden claim"}),
+        '{"spans":[{"kind":"abstain","reason":"unsure"}],"answer":"x"}',
+        '{"spans":[{"kind":"inference","text":"x","confidence":0,"confidence":1}]}',
+        '{"spans":[{"kind":"inference","text":"x","confidence":NaN}]}',
+    ],
+)
+def test_closed_schema_without_coercion(invalid):
+    assert parse(message(invalid), ["s1"]).error
+
+
+def test_ambiguous_sources_fail_before_call():
+    with pytest.raises(ValueError):
+        request("q", [Source("a", "one"), Source("a", "two")])

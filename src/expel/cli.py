@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
-import os
 import re
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,35 +28,85 @@ def pct(x: float) -> str:
 
 def pts(d: tuple[float, float, float]) -> str:
     m, lo, hi = (100 * v for v in d)
+    if lo == hi:
+        return f"{m:+.1f} (no interval)"
     return f"{m:+.1f} [{lo:+.1f}, {hi:+.1f}]"
 
 
 def render(s: dict[str, Any], meta: dict[str, Any]) -> str:
     head = f"{meta['model']}, effort {meta['effort']}, {s['n']:,} questions"
-    lines = [f"| {head} | correct | wrong | declined | F1 |", "|---|--:|--:|--:|--:|"]
+    lines = [f"| {head} | correct | wrong | no attempt | F1 |", "|---|--:|--:|--:|--:|"]
     for k, label in LABELS.items():
         r = s["rows"][k]
         lines.append(
             f"| {label} | {pct(r['correct'])} | {pct(r['wrong'])} | {pct(r['declined'])} "
             f"| {r['f1']:.3f} |"
         )
-    lines += ["", "| change vs plain, points (95% CI) | wrong | correct |", "|---|--:|--:|"]
-    for k, d in s["vs_plain"].items():
-        lines.append(f"| {LABELS[k]} | {pts(d['wrong'])} | {pts(d['correct'])} |")
+    counts = " / ".join(str(s["complete"][a]) for a in bench.ARMS)
+    lines += ["", f"Paired {s['n']} of {s['expected']} questions. Completed by arm {counts}."]
+    if meta["sha256"] == bench.DATA_SHA and s["n"] < bench.DATA_ROWS:
+        lines += ["", "**Pilot or partial sample.** The full comparison requires 1,000 pairs."]
+    if not any(s["counts"][a]["CORRECT"] for a in bench.ARMS):
+        lines += ["", "**No correct answers.** This sample cannot show retained accuracy."]
+    for baseline in ("decline", "plain"):
+        lines += [
+            "",
+            f"| change vs {LABELS[baseline]}, points (95% CI) | wrong | correct |",
+            "|---|--:|--:|",
+        ]
+        for k, d in s[f"vs_{baseline}"].items():
+            lines.append(f"| {LABELS[k]} | {pts(d['wrong'])} | {pts(d['correct'])} |")
+    p = s["paired_errors"]
+    exact = f" Exact two-sided McNemar p = {p['p_exact']:.4g}." if p["p_exact"] is not None else ""
+    lines += [
+        "",
+        f"Wrong with permission alone on {len(p['permission_only'])} questions, "
+        f"with the contract alone on {len(p['contract_only'])}, "
+        f"with both on {p['both']} and with neither on {p['neither']}.{exact}",
+    ]
+    changes = s["permission_to_contract"]
+    wrong, correct = changes["INCORRECT"], changes["CORRECT"]
+    if sum(wrong.values()):
+        lines += [
+            "",
+            f"Of {sum(wrong.values())} wrong answers with permission, the contract "
+            f"corrected {wrong['CORRECT']} and gave no answer on {wrong['NOT_ATTEMPTED']}.",
+        ]
+    if sum(correct.values()):
+        lines += [
+            "",
+            f"The contract kept {correct['CORRECT']} of {sum(correct.values())} "
+            "correct answers with permission.",
+        ]
+    else:
+        lines += ["", "Permission had no correct answers to retain."]
+    clean = s["without_failures"]
+    if clean["n"] < s["n"]:
+        lines += [
+            "",
+            f"Excluding questions with any output failure leaves {clean['n']} pairs. "
+            f"Permission had {len(clean['permission_only']) + clean['both']} wrong, "
+            f"contract had {len(clean['contract_only']) + clean['both']} wrong.",
+        ]
     c = s["calibration"]
+    lines += ["", f"Single-claim calibration covers {c['n']} of {c['attempted']} attempts."]
     if c["n"]:
         lines += [
             "",
-            f"Contract confidence on its {c['n']} graded answers: mean {c['mean_confidence']:.2f}, "
+            f"Mean confidence {c['mean_confidence']:.2f}, "
             f"accuracy {c['accuracy']:.2f}, ECE {c['ece']:.3f}, Brier {c['brier']:.3f}.",
         ]
     refusals = " / ".join(str(s["refusals"][a]) for a in bench.ARMS)
+    failures = " / ".join(str(s["failures"][a]) for a in bench.ARMS)
+    dataset = "SimpleQA Verified" if meta["sha256"] == bench.DATA_SHA else "Custom CSV"
+    sha = meta["sha256"] or meta["sample_sha256"]
     run = f" [Run]({meta['run_url']})." if meta.get("run_url") else ""
     lines += [
         "",
-        f"Grader {meta['grader']} with the SimpleQA Verified autorater prompt. "
-        f"Refusals {refusals}, contract failures {s['contract_failures']}. "
-        f"Cost ${meta['usd']:.2f}. Dataset sha256 `{meta['sha256'][:12]}`.{run}",
+        f"Grader {meta['grader']} with an adapted SimpleQA Verified prompt. "
+        f"Refusals {refusals}, output failures {failures} (plain / permission / contract). "
+        f"Metered ${meta['usd']:.6f}, unresolved reservations ${meta['held']:.6f}. "
+        f"{dataset} SHA256 `{sha[:12]}`.{run}",
     ]
     return "\n".join(lines)
 
@@ -67,16 +116,28 @@ def write_readme(readme: Path, block: str) -> None:
     pattern = re.compile(re.escape(START) + ".*?" + re.escape(END), re.DOTALL)
     if not pattern.search(text):
         raise SystemExit(f"{readme} has no {START} ... {END} block")
-    readme.write_text(pattern.sub(f"{START}\n{block}\n{END}", text), encoding="utf-8")
+    bench.atomic_write(readme, pattern.sub(lambda _: f"{START}\n{block}\n{END}", text))
 
 
 def report(out: Path, readme: Path | None) -> str:
-    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-    meta["usd"] = bench.total_usd(out / "answers.jsonl")
-    summary = stats.summarize(bench.read_records(out / "answers.jsonl"))
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    with bench.locked(out):
+        return _report_locked(out, readme)
+
+
+def _report_locked(out: Path, readme: Path | None) -> str:
+    meta = bench.read_meta(out / "meta.json")
+    records = bench.read_records(out / "answers.jsonl", meta)
+    meta["usd"] = sum(r.usd for r in records)
+    meta["held"] = sum(r.held for r in records)
+    summary = stats.summarize(records, expected=meta["questions"])
+    summary.update(run_id=meta["run_id"], usd=round(meta["usd"], 9), held=round(meta["held"], 9))
+    bench.atomic_write(out / "summary.json", json.dumps(summary, indent=2) + "\n")
     block = render(summary, meta)
     if readme:
+        if summary["n"] != summary["expected"]:
+            raise SystemExit("partial run, leaving README unchanged")
+        if meta["held"]:
+            raise SystemExit("unresolved reservations, leaving README unchanged")
         write_readme(readme, block)
     return block
 
@@ -84,43 +145,42 @@ def report(out: Path, readme: Path | None) -> str:
 def run(args: argparse.Namespace) -> None:
     from anthropic import AsyncAnthropic
 
-    path, sha = (Path(args.data), "local") if args.data else bench.fetch(Path(args.cache))
+    if args.limit is not None and args.limit <= 0:
+        raise SystemExit("--limit must be positive")
+    if args.data:
+        path = Path(args.data)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        path, sha = bench.fetch(Path(args.cache))
     questions = bench.load(path)
     if not args.data and len(questions) != bench.DATA_ROWS:
         raise SystemExit(f"expected {bench.DATA_ROWS} questions, got {len(questions)}")
-    questions = questions[: args.limit] if args.limit else questions
+    if args.limit and args.limit > len(questions):
+        raise SystemExit("--limit exceeds available questions")
+    questions = questions[: args.limit]
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    meta = {
-        "model": args.model,
-        "effort": args.effort,
-        "grader": args.grader,
-        "sha256": sha,
-        "questions": len(questions),
-        "date": datetime.now(UTC).date().isoformat(),
-    }
-    if os.environ.get("GITHUB_RUN_ID"):
-        meta["run_url"] = (
-            f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-            f"/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-        )
-    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-
     runner = bench.Runner(
-        AsyncAnthropic(max_retries=8),
+        AsyncAnthropic(max_retries=0),
         out / "answers.jsonl",
         model=args.model,
         effort=args.effort,
         grader=args.grader,
         max_usd=args.max_usd,
         concurrency=args.concurrency,
+        data_sha=sha,
     )
     try:
         n = asyncio.run(runner.run(questions))
+    except bench.OverBudget as exc:
+        raise SystemExit(str(exc)) from exc
     finally:
-        print(f"spent ${runner.spent:.2f} this run", file=sys.stderr)
-    print(f"{n} answers graded", file=sys.stderr)
-    print(report(out, Path(args.readme) if args.readme else None))
+        print(f"Cumulative usage ${runner.spent:.6f}, reserved ${runner.held:.6f}", file=sys.stderr)
+    print(f"{n} newly completed answers", file=sys.stderr)
+    with bench.locked(out):
+        records = bench.read_records(runner.out)
+        if len(records) != len(questions) * len(bench.ARMS) or any(not r.complete for r in records):
+            raise SystemExit("incomplete grades, inspect answers.jsonl and resume")
+        print(_report_locked(out, Path(args.readme) if args.readme else None))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -130,10 +190,14 @@ def main(argv: list[str] | None = None) -> None:
     r = sub.add_parser("run", help="answer and grade SimpleQA Verified under every arm")
     r.add_argument("--limit", type=int, help="first N questions only")
     r.add_argument("--model", default=contract.MODEL)
-    r.add_argument("--effort", default=contract.EFFORT)
+    r.add_argument(
+        "--effort", choices=("low", "medium", "high", "xhigh", "max"), default=contract.EFFORT
+    )
     r.add_argument("--grader", default=bench.GRADER)
-    r.add_argument("--max-usd", type=float, default=60.0, help="stop starting calls past this")
-    r.add_argument("--concurrency", type=int, default=8)
+    r.add_argument(
+        "--max-usd", type=float, required=True, help="cumulative USD cap for this directory"
+    )
+    r.add_argument("--concurrency", type=int, default=1)
     r.add_argument("--out", default="results")
     r.add_argument("--cache", default=".cache")
     r.add_argument("--data", help="a local CSV in the SimpleQA Verified format")
